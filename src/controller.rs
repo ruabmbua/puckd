@@ -255,6 +255,11 @@ impl Slot {
         self.clone.as_ref().map(|c| c.fd())
     }
 
+    /// The clone's node while a client uses it (the periodic scan checks it still does).
+    pub fn clone_in_use(&self) -> Option<std::path::PathBuf> {
+        self.client.as_ref().and(self.clone.as_ref()).and_then(|c| c.dev_path())
+    }
+
     /// Create or remove the pass-through clone as the state asks for.
     fn sync_clone(&mut self, cfg: &Config) {
         let want = self.connected && self.exclusive() && cfg.general.passthrough && !self.held;
@@ -386,7 +391,7 @@ impl Slot {
     }
 
     /// Periodic: notice when the clone's user let go, and keep the clone in sync.
-    pub fn check_passthrough(&mut self, cfg: &Config, desk: &mut DesktopDevices) {
+    pub fn check_passthrough(&mut self, scan: &crate::backoff::Scan, cfg: &Config, desk: &mut DesktopDevices) {
         // The program the controller was taken back from has exited: offer it again.
         if let Some(pid) = self.held_from
             && !std::path::Path::new(&format!("/proc/{pid}")).exists()
@@ -395,8 +400,9 @@ impl Slot {
             self.held = false;
             self.held_from = None;
         }
-        if let (Some(client), Some(c)) = (&self.client, &self.clone) {
-            match c.holder() {
+        // Not covered by the scan (the clone came or went meanwhile): wait for the next one.
+        if let (Some(client), Some(holder)) = (&self.client, self.clone.as_ref().and_then(|c| c.holder_in(scan))) {
+            match holder {
                 None => {
                     let (name, took) = (client.name.clone(), client.takes_over);
                     info!("{}: {name} let go of the controller", self.label());

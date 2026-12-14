@@ -208,13 +208,17 @@ impl Clone {
     }
 
     /// Who holds the clone open, Steam preferred. None when nobody does.
+    /// Scans /proc right away: for one-off checks; the periodic one uses `holder_in`.
     pub fn holder(&self) -> Option<Holder> {
         let dev = self.dev_path()?;
         let openers = crate::backoff::openers(std::slice::from_ref(&dev));
-        let list = openers.get(&dev)?;
-        let o = list.iter().find(|o| o.is_steam()).or_else(|| list.first())?;
-        let steam = o.is_steam();
-        Some(Holder { name: if steam { "Steam".into() } else { o.comm.clone() }, steam, pid: o.pid })
+        Holder::pick(openers.get(&dev)?)
+    }
+
+    /// Who held the clone in `scan`; None if the scan didn't cover the clone's node.
+    pub fn holder_in(&self, scan: &crate::backoff::Scan) -> Option<Option<Holder>> {
+        let dev = self.dev_path()?;
+        Some(Holder::pick(scan.get(&dev)?))
     }
 }
 
@@ -239,6 +243,15 @@ pub struct Holder {
     pub name: String,
     pub steam: bool,
     pub pid: u32,
+}
+
+impl Holder {
+    /// Steam if it is among `list`, else the first.
+    fn pick(list: &[crate::backoff::Opener]) -> Option<Self> {
+        let o = list.iter().find(|o| o.is_steam()).or_else(|| list.first())?;
+        let steam = o.is_steam();
+        Some(Holder { name: if steam { "Steam".into() } else { o.comm.clone() }, steam, pid: o.pid })
+    }
 }
 
 /// Zero the inputs of a state report (0x42/0x45/0x47), keeping sequence and timestamps.

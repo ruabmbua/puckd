@@ -19,14 +19,17 @@ use crate::sys;
 
 const RESCAN: Duration = Duration::from_secs(2);
 const MAX_SLEEP: Duration = Duration::from_millis(1000);
+/// A loop round busier than this holds back the controller's input: worth a warning.
+const STALL: Duration = Duration::from_millis(30);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Target {
     Hid,
     Pad,
     Clone,
     Osk,
     DevWatch,
+    ProcScan,
 }
 
 pub struct Daemon {
@@ -36,6 +39,8 @@ pub struct Daemon {
     desk: DesktopDevices,
     last_scan: Option<Instant>,
     last_backoff: Option<Instant>,
+    /// The /proc scan behind back-off and pass-through release, off the main loop.
+    scanner: backoff::Scanner,
     osk: Overlay,
     presets: Presets,
     /// Focused window (app_id, title), from the overlay thread.
@@ -63,6 +68,7 @@ impl Daemon {
             desk,
             last_scan: None,
             last_backoff: None,
+            scanner: backoff::Scanner::new()?,
             osk,
             presets,
             focused: None,
@@ -120,9 +126,20 @@ impl Daemon {
         }
     }
 
-    fn check_backoff(&mut self) {
+    /// The nodes the next /proc scan looks at: the controllers (for back-off) and the
+    /// clones in use (to notice their client letting go).
+    fn scan_devs(&self) -> Vec<PathBuf> {
+        let mut devs: Vec<PathBuf> = Vec::new();
+        if self.cfg.general.backoff != Backoff::Never {
+            devs.extend(self.slots.values().map(|s| s.info.dev.clone()));
+        }
+        devs.extend(self.slots.values().filter_map(|s| s.clone_in_use()));
+        devs
+    }
+
+    fn check_backoff(&mut self, scan: &backoff::Scan) {
         for s in self.slots.values_mut() {
-            s.check_passthrough(&self.cfg, &mut self.desk);
+            s.check_passthrough(scan, &self.cfg, &mut self.desk);
         }
         let mode = self.cfg.general.backoff;
         if mode == Backoff::Never {
@@ -131,13 +148,10 @@ impl Daemon {
             }
             return;
         }
-        let devs: Vec<PathBuf> = self.slots.values().map(|s| s.info.dev.clone()).collect();
-        let openers = backoff::openers(&devs);
         for s in self.slots.values_mut() {
-            let others: Vec<_> = openers
-                .get(&s.info.dev)
-                .map(|v| v.iter().filter(|o| mode == Backoff::Any || o.is_steam()).cloned().collect())
-                .unwrap_or_default();
+            // A slot found after the scan started: wait for the next one.
+            let Some(list) = scan.get(&s.info.dev) else { continue };
+            let others: Vec<_> = list.iter().filter(|o| mode == Backoff::Any || o.is_steam()).cloned().collect();
             if let Some(o) = others.first() {
                 s.back_off(&format!("{} (pid {})", o.comm, o.pid), &mut self.desk);
             } else {
@@ -406,6 +420,7 @@ impl Daemon {
         );
         let backoff_every = Duration::from_millis(self.cfg.general.backoff_check_ms.max(250));
         while !sys::quit_requested() {
+            let round = Instant::now();
             if sys::take_reload() {
                 self.reload();
             }
@@ -426,13 +441,17 @@ impl Daemon {
             let busy = self.slots.values().any(|s| s.busy());
             if !busy {
                 self.last_backoff = None;
-            } else if self.last_backoff.is_none_or(|t| now.duration_since(t) >= backoff_every) {
-                self.check_backoff();
+            } else if !self.scanner.pending()
+                && self.last_backoff.is_none_or(|t| now.duration_since(t) >= backoff_every)
+            {
+                let devs = self.scan_devs();
+                self.scanner.request(devs);
                 self.last_backoff = Some(now);
             }
 
-            let mut fds = vec![self.osk.wake_fd()];
-            let mut targets: Vec<(String, Target)> = vec![(String::new(), Target::Osk)];
+            let mut fds = vec![self.osk.wake_fd(), self.scanner.fd()];
+            let mut targets: Vec<(String, Target)> =
+                vec![(String::new(), Target::Osk), (String::new(), Target::ProcScan)];
             if let Some(w) = &self.dev_watch {
                 fds.push(w.fd());
                 targets.push((String::new(), Target::DevWatch));
@@ -454,7 +473,7 @@ impl Daemon {
             // Nothing connected: sleep until a device, the overlay or a signal wakes us.
             let mut wake: Option<Instant> = busy.then_some(now + MAX_SLEEP);
             let poll_scan = self.dev_watch.is_none().then(|| self.last_scan.map(|t| t + RESCAN)).flatten();
-            let backoff_at = self.last_backoff.map(|t| t + backoff_every);
+            let backoff_at = self.last_backoff.filter(|_| !self.scanner.pending()).map(|t| t + backoff_every);
             let slot_deadlines: Vec<Instant> =
                 self.slots.values().filter_map(|s| s.next_deadline(now, &self.cfg)).collect();
             for t in [self.osk.prompt_deadline(), self.scan_due, poll_scan, backoff_at]
@@ -465,6 +484,7 @@ impl Daemon {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
             let timeout = wake.map(|w| w.saturating_duration_since(Instant::now()));
+            let before_poll = round.elapsed();
             let revents = match sys::poll(&fds, timeout) {
                 Ok(r) => r,
                 Err(e) => {
@@ -476,23 +496,43 @@ impl Daemon {
 
             let now = Instant::now();
             let mut dead = Vec::new();
+            // Where a busy round's time went, for the stall warning.
+            let mut phases: Vec<(String, Duration)> = vec![("before poll".into(), before_poll)];
+            let mut t = Instant::now();
+            let mut lap = |name: &dyn Fn() -> String| {
+                let d = t.elapsed();
+                if d >= Duration::from_millis(5) {
+                    phases.push((name(), d));
+                }
+                t = Instant::now();
+            };
             for ((key, target), rev) in targets.iter().zip(revents) {
                 if rev == 0 {
                     continue;
                 }
+                lap(&|| "between handlers".into());
                 if let Target::Osk = target {
                     self.handle_osk_events();
+                    lap(&|| "overlay events".into());
+                    continue;
+                }
+                if let Target::ProcScan = target {
+                    if let Some(scan) = self.scanner.take() {
+                        self.check_backoff(&scan);
+                    }
+                    lap(&|| "scan result".into());
                     continue;
                 }
                 if let Target::DevWatch = target {
                     if self.dev_watch.as_ref().is_some_and(|w| w.hidraw_changed()) {
                         self.scan_due = Some(now);
                     }
+                    lap(&|| "dev watch".into());
                     continue;
                 }
                 let Some(slot) = self.slots.get_mut(key) else { continue };
                 match target {
-                    Target::Osk | Target::DevWatch => {}
+                    Target::Osk | Target::DevWatch | Target::ProcScan => {}
                     Target::Hid => {
                         if rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 && rev & libc::POLLIN == 0 {
                             dead.push(key.clone());
@@ -508,12 +548,15 @@ impl Daemon {
                     Target::Pad => slot.on_pad_readable(now),
                     Target::Clone => slot.on_clone_readable(&self.cfg, &mut self.desk),
                 }
+                lap(&|| format!("{key} {target:?}"));
             }
             for k in dead {
                 self.drop_slot(&k, "device gone");
             }
-            for s in self.slots.values_mut() {
+            lap(&|| "dropping slots".into());
+            for (k, s) in self.slots.iter_mut() {
                 s.tick(now, &self.cfg, &mut self.desk, &mut self.osk);
+                lap(&|| format!("{k} timers"));
             }
             // Owner gone, disconnected, backed off or taken over by Steam: close the overlay
             // (and whatever it was asking, e.g. a name being typed).
@@ -531,13 +574,16 @@ impl Daemon {
                 info!("no controller left to answer the popup, dismissing it");
                 self.osk.dismiss();
             }
+            lap(&|| "overlay close/dismiss".into());
             self.mode_banners();
             for s in self.slots.values_mut() {
                 if let Some(t) = s.toast.take() {
                     self.osk.toast(t);
                 }
             }
+            lap(&|| "banners".into());
             self.osk.tick();
+            lap(&|| "overlay tick".into());
             for (p, app, answer) in self.osk.take_answers() {
                 match answer {
                     osk::Answer::Session => {
@@ -556,8 +602,20 @@ impl Daemon {
             if self.focus_pending && self.any_active() {
                 self.apply_focus();
             }
+            lap(&|| "answers/focus".into());
             self.osk.keep_running();
+            lap(&|| "overlay keep running".into());
             self.sync_osk_status();
+            lap(&|| "overlay status".into());
+            let busy_for = before_poll + now.elapsed();
+            if busy_for >= STALL {
+                let what: Vec<String> = phases
+                    .iter()
+                    .filter(|(_, d)| *d >= Duration::from_millis(5))
+                    .map(|(n, d)| format!("{n} {} ms", d.as_millis()))
+                    .collect();
+                warn!("main loop busy for {} ms (input waits meanwhile): {}", busy_for.as_millis(), what.join(", "));
+            }
         }
         info!("shutting down");
         for s in self.slots.values_mut() {

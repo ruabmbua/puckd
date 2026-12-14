@@ -26,7 +26,13 @@ sleeps until one of them fires (no timeout):
   connect report wakes the loop.
 - The `/proc` scan for other openers (back-off, pass-through holders) runs every
   `backoff_check_ms` only while a slot is busy (`Slot::busy`: connected, backed off, or
-  lent to a client), and right away when one becomes busy.
+  lent to a client), and right away when one becomes busy. One scan covers the controller
+  nodes and the clones in use, and it runs on a worker thread (`backoff::Scanner`, result
+  via an eventfd in the poll set): with a Proton game running it reads tens of thousands of
+  fd links (ntsync objects are fds) and took 100–200 ms, input froze meanwhile and caught up
+  in a burst.
+- A loop round busy for 30 ms or more (input waits meanwhile) logs a warning naming the
+  phases that took 5 ms or more.
 - Focus changes are only acted on (preset popup, auto switch, switching back) while puckd
   drives a controller (`any_active`); otherwise `focus_pending` defers the decision until
   one connects.
