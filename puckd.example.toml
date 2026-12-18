@@ -11,6 +11,8 @@ start_mode = "desktop"     # "desktop" or "gamepad"
 switch_button = "menu"     # hold this to switch modes; a short press still goes through
 switch_hold_ms = 600
 osk_button = "qam"         # opens/closes the on-screen keyboard + settings overlay ("none" = off)
+osk_position = "bottom"    # where the overlay sits: "bottom", "top", "left", "right" or a corner
+                           # ("top-left", ...); push the right stick while it is open to move it
 backoff = "any"            # "any": step aside when any other program opens the controller
                            # (Steam, SDL3 games with native support); "steam"; "never"
 backoff_check_ms = 2000

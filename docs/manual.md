@@ -85,6 +85,9 @@ Rumble works in games through the normal force-feedback interface.
 
 Press **QAM (⋯)** to open or close the overlay, in either mode. It sits at the bottom of
 the screen and never takes keyboard focus: what you type goes to the window behind it.
+**Push the right stick** toward an edge or corner to move the overlay there, e.g. to
+uncover what it hides. It stays there, also after a restart (`osk_position` in
+`puckd.toml`, or *Overlay position* on the Controller tab).
 While it is open, the controller only controls the overlay; games don't see that input.
 Closing and reopening it brings you back to the same page and entry.
 

@@ -265,6 +265,12 @@ impl Daemon {
                         Ok(()) => info!("saved settings to {}", self.cfg_path.display()),
                         Err(e) => error!("saving settings failed: {e}"),
                     },
+                    menu::Effect::OskPosition => {
+                        debug!("overlay: moved to {}", self.cfg.general.osk_position.name());
+                        if let Err(e) = menu::save_osk_position(&self.cfg, &self.cfg_path) {
+                            error!("saving the overlay position failed: {e}");
+                        }
+                    }
                     menu::Effect::None => {}
                 },
                 osk::Event::Closed => info!("overlay closed by the compositor"),

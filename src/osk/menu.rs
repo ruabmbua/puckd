@@ -4,7 +4,7 @@
 use crate::osk::cut;
 use std::path::Path;
 
-use crate::config::{Backoff, Config, Mode, PresetSwitch, Profile, Toggle};
+use crate::config::{Backoff, Config, Dock, Mode, PresetSwitch, Profile, Toggle};
 use crate::osk::{Item, Status, Value};
 use crate::presets::{Presets, State};
 use crate::proto::charge_state_name;
@@ -18,6 +18,22 @@ const MOTION: &[(Toggle, &str)] = &[(Toggle::Auto, "auto"), (Toggle::On, "on"), 
 const BACKOFF: &[(Backoff, &str)] = &[(Backoff::Any, "any"), (Backoff::Steam, "steam"), (Backoff::Never, "never")];
 const PRESET_SWITCH: &[(PresetSwitch, &str)] =
     &[(PresetSwitch::Ask, "ask"), (PresetSwitch::Auto, "automatic"), (PresetSwitch::Off, "off")];
+/// Clockwise from the top-left corner, so left/right in the menu goes around the screen.
+const DOCKS: &[(Dock, &str)] = &[
+    (Dock::TopLeft, "top left"),
+    (Dock::Top, "top"),
+    (Dock::TopRight, "top right"),
+    (Dock::Right, "right"),
+    (Dock::BottomRight, "bottom right"),
+    (Dock::Bottom, "bottom"),
+    (Dock::BottomLeft, "bottom left"),
+    (Dock::Left, "left"),
+];
+
+/// The value of the "Overlay position" entry.
+pub fn dock_value(d: Dock) -> Value {
+    choice(d, DOCKS)
+}
 
 fn choice<T: PartialEq>(cur: T, opts: &[(T, &str)]) -> Value {
     Value::Choice {
@@ -258,6 +274,11 @@ pub fn items(cfg: &Config, mode: Mode, p: &Presets, serial: Option<&str>) -> Vec
         item("haptics.enabled", "Haptics", Value::Toggle(cfg.haptics.enabled)),
         item("haptics.pointer_ticks", "Pointer ticks", Value::Toggle(cfg.haptics.pointer_ticks)),
         item("general.backoff", "Step aside for", choice(cfg.general.backoff, BACKOFF)),
+        item(
+            "general.osk_position",
+            "Overlay position (or push the right stick)",
+            dock_value(cfg.general.osk_position),
+        ),
         item("general.notify", "Connect / disconnect banners", Value::Toggle(cfg.general.notify)),
         item(
             "general.passthrough",
@@ -307,6 +328,7 @@ pub fn status(c: &StatusCtx) -> Status {
         mapping,
         presets_title,
         presets,
+        dock: c.cfg.general.osk_position,
     }
 }
 
@@ -319,6 +341,9 @@ pub enum Effect {
     Mode(Mode),
     /// Write the config file.
     Save,
+    /// The overlay moved: write just its position (it is moved with the stick, not in a
+    /// menu, so nobody would think of "Save settings").
+    OskPosition,
     /// Preset actions (the daemon owns the presets).
     PresetNew(String),
     PresetSave,
@@ -398,6 +423,14 @@ pub fn apply(cfg: &mut Config, id: &str, v: &Value) -> Effect {
         "general.backoff" => cfg.general.backoff = BACKOFF[idx(v).min(BACKOFF.len() - 1)].0,
         "general.notify" => cfg.general.notify = b(v),
         "general.passthrough" => cfg.general.passthrough = b(v),
+        "general.osk_position" => {
+            let d = DOCKS[idx(v).min(DOCKS.len() - 1)].0;
+            if cfg.general.osk_position == d {
+                return Effect::None;
+            }
+            cfg.general.osk_position = d;
+            return Effect::OskPosition;
+        }
         "general.preset_switch" => cfg.general.preset_switch = PRESET_SWITCH[idx(v).min(PRESET_SWITCH.len() - 1)].0,
         "remap.clear" => cfg.gamepad.remap.clear(),
         id if id.starts_with("remap.") => {
@@ -479,8 +512,16 @@ pub fn save(cfg: &Config, path: &Path) -> Result<(), String> {
     set(d, "general", "preset_switch", value(pswitch));
     set(d, "general", "notify", value(cfg.general.notify));
     set(d, "general", "passthrough", value(cfg.general.passthrough));
+    set(d, "general", "osk_position", value(cfg.general.osk_position.name()));
     write_doc(&doc, path)?;
     save_names(cfg, path)
+}
+
+/// Write the overlay position into the config file.
+pub fn save_osk_position(cfg: &Config, path: &Path) -> Result<(), String> {
+    let mut doc = open_doc(path)?;
+    set(&mut doc, "general", "osk_position", toml_edit::value(cfg.general.osk_position.name()));
+    write_doc(&doc, path)
 }
 
 /// Write the controller names ([names]) into the config file.
@@ -538,6 +579,11 @@ mod tests {
         l4.step(2); // itself -> nothing -> A
         apply(&mut cfg, "remap.l4", &l4);
         assert_eq!(cfg.gamepad.remap.get("l4").map(String::as_str), Some("a"));
+        let mut pos = its.iter().find(|i| i.id == "general.osk_position").unwrap().value.clone();
+        pos.step(1); // bottom -> bottom left
+        assert_eq!(apply(&mut cfg, "general.osk_position", &pos), Effect::OskPosition);
+        assert_eq!(apply(&mut cfg, "general.osk_position", &pos), Effect::None);
+        assert_eq!(cfg.general.osk_position, Dock::BottomLeft);
 
         let dir = std::env::temp_dir().join(format!("puckd-test-{}", std::process::id()));
         let path = dir.join("puckd.toml");
@@ -545,12 +591,15 @@ mod tests {
         std::fs::write(&path, "# my comment\n[desktop]\nsmoothing = 0.3 # keep\n").unwrap();
         save(&cfg, &path).unwrap();
         save_default_preset(&cfg.gamepad, &path).unwrap();
+        cfg.general.osk_position = Dock::TopRight;
+        save_osk_position(&cfg, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my comment") && text.contains("# keep"));
         let back = Config::load(&path).unwrap();
         assert_eq!(back.gamepad.profile, Profile::XboxElite);
         assert!((back.desktop.pointer_speed - 0.9).abs() < 1e-4);
         assert!((back.desktop.smoothing - 0.3).abs() < 1e-4);
+        assert_eq!(back.general.osk_position, Dock::TopRight);
         // The Default preset never gets a mapping written.
         assert!(back.gamepad.remap.is_empty());
         std::fs::remove_dir_all(dir).unwrap();

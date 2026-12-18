@@ -138,6 +138,8 @@ pub struct Status {
     /// "Presets" page.
     pub presets_title: String,
     pub presets: Vec<Item>,
+    /// Where the overlay sits.
+    pub dock: crate::config::Dock,
 }
 
 /// Marks a filled-in part of a UI text (a program, controller or preset name): when the

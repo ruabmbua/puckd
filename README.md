@@ -249,7 +249,8 @@ puckd's virtual keyboard into the focused window.
 **Keyboard tab**: each trackpad moves a cursor over its half of the keyboard; a pad click or
 LT/RT types the key under it. Or move the focus with the d-pad and press A. B / X / Y / ≡
 are Backspace / Space / Shift / Enter. Modifiers are sticky (tap once for the next key,
-twice to lock). LB/RB switch to the Controller tab.
+twice to lock). LB/RB switch to the Controller tab. On any page, push the **right stick**
+toward an edge or corner to move the overlay there (remembered in `puckd.toml`).
 
 **Controller tab**, in three sections:
 - *Preset* (how games see the controller): the active preset, button mapping, emulated

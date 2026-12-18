@@ -44,6 +44,65 @@ pub enum Profile {
     Extended,
 }
 
+/// Where the overlay sits on the screen: an edge or a corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Dock {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Right,
+    BottomLeft,
+    #[default]
+    Bottom,
+    BottomRight,
+}
+
+impl Dock {
+    /// Counter-clockwise from the right, in 45° steps (as a stick angle).
+    pub const AROUND: [Dock; 8] = [
+        Dock::Right,
+        Dock::TopRight,
+        Dock::Top,
+        Dock::TopLeft,
+        Dock::Left,
+        Dock::BottomLeft,
+        Dock::Bottom,
+        Dock::BottomRight,
+    ];
+
+    /// The position a stick pushed to (x, y) points at (y up-positive).
+    pub fn toward(x: f32, y: f32) -> Dock {
+        let a = y.atan2(x) / std::f32::consts::FRAC_PI_4;
+        Self::AROUND[(a.round() as i32).rem_euclid(8) as usize]
+    }
+
+    /// (left, right, top, bottom): whether it touches that screen edge.
+    pub fn edges(self) -> (bool, bool, bool, bool) {
+        use Dock::*;
+        (
+            matches!(self, TopLeft | Left | BottomLeft),
+            matches!(self, TopRight | Right | BottomRight),
+            matches!(self, TopLeft | Top | TopRight),
+            matches!(self, BottomLeft | Bottom | BottomRight),
+        )
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dock::TopLeft => "top-left",
+            Dock::Top => "top",
+            Dock::TopRight => "top-right",
+            Dock::Left => "left",
+            Dock::Right => "right",
+            Dock::BottomLeft => "bottom-left",
+            Dock::Bottom => "bottom",
+            Dock::BottomRight => "bottom-right",
+        }
+    }
+}
+
 /// What to do when an app with an associated preset gets focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +132,9 @@ pub struct General {
     /// Button that opens/closes the on-screen keyboard + settings overlay in any mode
     /// ("none" to disable; desktop mode can also bind "osk" to a button).
     pub osk_button: String,
+    /// Where the overlay sits: "bottom" (default), "top", "left", "right" or a corner
+    /// ("top-left", ...). Push the right stick while it is open to move it.
+    pub osk_position: Dock,
     pub backoff: Backoff,
     pub backoff_check_ms: u64,
     /// When a window whose app has a preset gets focus: "ask", "auto" or "off".
@@ -95,6 +157,7 @@ impl Default for General {
             switch_button: "menu".into(),
             switch_hold_ms: 600,
             osk_button: "qam".into(),
+            osk_position: Dock::Bottom,
             backoff: Backoff::Any,
             backoff_check_ms: 2000,
             preset_switch: PresetSwitch::Ask,

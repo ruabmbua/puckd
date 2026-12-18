@@ -34,6 +34,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 
+use crate::config::Dock;
 use crate::osk::layout::Labels;
 use crate::osk::model::Model;
 use crate::osk::render::{self, Fonts, Geo, HEIGHT, PROMPT_H, PROMPT_W, TOAST_H, TOAST_W, WIDTH};
@@ -47,6 +48,23 @@ use smithay_client_toolkit::reexports::protocols_wlr::foreign_toplevel::v1::clie
 };
 
 const BTN_LEFT: u32 = 0x110;
+/// Gap between the overlay and the screen edges it is docked against.
+const EDGE: i32 = 24;
+
+/// Anchor the overlay to the edges of `dock`. An edge-only dock (e.g. Left) is centred
+/// along that edge, since the layer surface is anchored to just one side.
+fn place(layer: &LayerSurface, dock: Dock) {
+    let (l, r, t, b) = dock.edges();
+    let mut a = Anchor::empty();
+    for (on, edge) in [(l, Anchor::LEFT), (r, Anchor::RIGHT), (t, Anchor::TOP), (b, Anchor::BOTTOM)] {
+        if on {
+            a |= edge;
+        }
+    }
+    let m = |on: bool| if on { EDGE } else { 0 };
+    layer.set_anchor(a);
+    layer.set_margin(m(t), m(r), m(b), m(l));
+}
 
 pub fn run(rx: cchan::Channel<Cmd>, sink: EventSink) {
     if let Err(e) = run_inner(rx, &sink) {
@@ -92,6 +110,8 @@ struct App {
     pending_show: bool,
     configured: bool,
     frame_pending: bool,
+    /// Where the overlay surface is placed (follows `model.status.dock`).
+    dock: Dock,
     scale: i32,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -159,6 +179,7 @@ fn run_inner(rx: cchan::Channel<Cmd>, sink: &EventSink) -> Result<(), String> {
         pending_show: false,
         configured: false,
         frame_pending: false,
+        dock: Dock::default(),
         scale: 1,
         keyboard: None,
         pointer: None,
@@ -210,6 +231,7 @@ impl App {
         match cmd {
             Cmd::Show(tab) => {
                 self.model.show(tab, Instant::now());
+                self.dock = self.model.status.dock;
                 self.pending_show = true;
                 self.place_prompt();
             }
@@ -251,9 +273,9 @@ impl App {
     fn create_layer(&mut self, qh: &QueueHandle<Self>) {
         let surface = self.compositor.create_surface(qh);
         let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("puckd-osk"), None);
-        layer.set_anchor(Anchor::BOTTOM);
+        self.dock = self.model.status.dock;
+        place(&layer, self.dock);
         layer.set_size(WIDTH, HEIGHT);
-        layer.set_margin(0, 0, 24, 0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(0);
         layer.commit();
@@ -264,9 +286,24 @@ impl App {
         self.model.dirty = true;
     }
 
-    /// Bottom margin of the popup: above the overlay while that is open.
+    /// Bottom margin of the popup: above the overlay while that is open at the bottom.
     fn prompt_margin(&self) -> i32 {
-        if self.layer.is_some() || self.pending_show { 24 + HEIGHT as i32 + 12 } else { 32 }
+        let below = self.dock.edges().3;
+        if (self.layer.is_some() || self.pending_show) && below { EDGE + HEIGHT as i32 + 12 } else { 32 }
+    }
+
+    /// Move the overlay when its position changed (right stick or the menu).
+    fn sync_dock(&mut self) {
+        let want = self.model.status.dock;
+        if want == self.dock {
+            return;
+        }
+        self.dock = want;
+        if let Some(layer) = &self.layer {
+            place(layer, want);
+            layer.commit();
+        }
+        self.place_prompt();
     }
 
     /// Bottom margin of the banner: above the overlay and the popup when they show.
@@ -402,6 +439,7 @@ impl App {
 
     fn maybe_draw(&mut self, qh: &QueueHandle<Self>) {
         self.sync_keyboard_grab();
+        self.sync_dock();
         self.draw_prompt(qh);
         self.draw_toast(qh);
         if self.pending_show {

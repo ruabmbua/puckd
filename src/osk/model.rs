@@ -10,6 +10,9 @@
 //! left/right changes, A activates, B goes back (sub-page -> Controller -> Keyboard).
 //! LB/RB switch between Keyboard and Controller.
 //!
+//! On every page but the input test, pushing the right stick moves the overlay to the edge
+//! or corner it points at.
+//!
 //! Button mapping page: A on an entry waits for the button it should act as (5 s timeout),
 //! X opens a list to pick from, Y resets the entry to "itself".
 //!
@@ -18,12 +21,17 @@
 
 use std::time::{Duration, Instant};
 
+use crate::config::Dock;
 use crate::osk::layout::{COLS, Kind, LabelMods, Labels, Layout, ModKey, ROWS};
 use crate::osk::{Event, Item, Status, Tab, Value};
 use crate::proto::{Side, State, btn};
 
 const NAV_DELAY: Duration = Duration::from_millis(350);
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Right stick: pushed past ON moves the overlay; it must come back below OFF after the
+/// overlay opens before it counts (it may be held while opening).
+const DOCK_ON: f32 = 0.7;
+const DOCK_OFF: f32 = 0.4;
 const NAV_REPEAT: Duration = Duration::from_millis(90);
 const KEY_BACKSPACE: u16 = 14;
 const KEY_SPACE: u16 = 57;
@@ -119,6 +127,8 @@ pub struct Model {
     lt_on: bool,
     rt_on: bool,
     nav: Nav,
+    /// The right stick was centred since the overlay opened (see `DOCK_ON`).
+    dock_armed: bool,
     pub dirty: bool,
 }
 
@@ -183,6 +193,7 @@ impl Model {
             lt_on: false,
             rt_on: false,
             nav: Nav::default(),
+            dock_armed: false,
             dirty: true,
         };
         m.refresh_labels(true);
@@ -239,6 +250,7 @@ impl Model {
         // Ignore buttons that are already down (e.g. the one that opened us).
         self.prev = u32::MAX;
         self.nav = Nav { dir: (0, 0), next: Some(now) };
+        self.dock_armed = false;
         self.dirty = true;
     }
 
@@ -575,6 +587,31 @@ impl Model {
 
     // ---- controller input ----
 
+    /// Right stick: move the overlay to the edge or corner it points at. Follows the stick
+    /// while it is held out, so a sloppy flick can be corrected before letting go.
+    fn dock_stick(&mut self, st: &State, out: &mut Vec<Event>) {
+        let (x, y) = (st.rx as f32 / 32767.0, st.ry as f32 / 32767.0);
+        let r = x.hypot(y);
+        if r < DOCK_OFF {
+            self.dock_armed = true;
+            return;
+        }
+        if !self.dock_armed || r < DOCK_ON {
+            return;
+        }
+        let d = Dock::toward(x, y);
+        if d != self.status.dock {
+            self.status.dock = d;
+            let value = crate::osk::menu::dock_value(d);
+            if let Some(it) = self.status.items.iter_mut().find(|it| it.id == "general.osk_position") {
+                it.value = value.clone();
+            }
+            out.push(Event::Set { id: "general.osk_position".into(), value });
+            out.push(Event::Haptic { click: true, side: Side::Right });
+            self.dirty = true;
+        }
+    }
+
     fn nav_dir(st: &State) -> (i32, i32) {
         let b = st.buttons;
         let mut dx = (b & btn::DPAD_RIGHT != 0) as i32 - (b & btn::DPAD_LEFT != 0) as i32;
@@ -685,6 +722,7 @@ impl Model {
             self.set_tab(t, &mut out);
             return out;
         }
+        self.dock_stick(st, &mut out);
         let dir = Self::nav_dir(st);
         let step = self.nav_step(dir, now);
 
@@ -1017,5 +1055,41 @@ mod tests {
         assert!(ev.contains(&Event::Set { id: "preset.new".into(), value: Value::Text("firef".into()) }));
         assert_eq!(m.tab, Tab::Presets);
         assert!(m.entry.is_none());
+    }
+
+    #[test]
+    fn right_stick_docks_the_overlay() {
+        let mut m = Model::new(Labels::fallback());
+        let t = Instant::now();
+        let stick = |x: i16, y: i16| State { rx: x, ry: y, ..Default::default() };
+        let docked =
+            |ev: &[Event]| ev.iter().any(|e| matches!(e, Event::Set { id, .. } if id == "general.osk_position"));
+        // Held while opening: ignored until it has been centred once.
+        m.show(Some(Tab::Keyboard), t);
+        let up = stick(0, 32767);
+        assert!(!docked(&m.input(&up, &up, t)));
+        assert_eq!(m.status.dock, Dock::Bottom);
+        m.input(&st(0), &st(0), t);
+        assert!(docked(&m.input(&up, &up, t)));
+        assert_eq!(m.status.dock, Dock::Top);
+        // Follows the stick while held out (to a corner), no repeats.
+        let ul = stick(-25000, 25000);
+        m.input(&ul, &ul, t);
+        assert_eq!(m.status.dock, Dock::TopLeft);
+        assert!(!docked(&m.input(&ul, &ul, t)));
+        // Works on the Controller pages too; a slight push does nothing.
+        m.input(&st(0), &st(0), t);
+        m.input(&st(btn::RB), &st(btn::RB), t);
+        assert_eq!(m.tab, Tab::Settings);
+        m.input(&st(0), &st(0), t);
+        let soft = stick(15000, 0);
+        m.input(&soft, &soft, t);
+        assert_eq!(m.status.dock, Dock::TopLeft);
+        let r = stick(32767, -3000);
+        m.input(&r, &r, t);
+        assert_eq!(m.status.dock, Dock::Right);
+        let dr = stick(25000, -25000);
+        m.input(&dr, &dr, t);
+        assert_eq!(m.status.dock, Dock::BottomRight);
     }
 }

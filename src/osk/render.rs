@@ -429,18 +429,22 @@ pub fn draw(model: &Model, fonts: &mut Fonts, scale: f32) -> Option<Pixmap> {
 
     let hint = match model.tab {
         Tab::Keyboard if model.entry.is_some() => {
-            "Type here or on your keyboard   B ⌫   X space   Y shift   ≡ / Enter: save   Esc: cancel   ⋯ close"
+            "Type here or on your keyboard   B ⌫   X space   Y shift   ≡ / Enter: save   Esc: cancel   R-stick: move   ⋯ close"
         }
         Tab::Keyboard => {
-            "Pads + click/trigger: type   D-pad + A: type   B ⌫   X space   Y shift   ≡ enter   LB/RB: tabs   ⋯ close"
+            "Pads + click/trigger: type   D-pad + A: type   B ⌫   X space   Y shift   ≡ enter   LB/RB: tabs   R-stick: move   ⋯ close"
         }
-        Tab::Settings => "D-pad: select / change   A: change / open   B: keyboard   LB/RB: tabs   ⋯ close",
+        Tab::Settings => {
+            "D-pad: select / change   A: change / open   B: keyboard   LB/RB: tabs   R-stick: move   ⋯ close"
+        }
         Tab::Mapping => match model.map_edit {
             Some(MapEdit::Capture { .. }) => "Press any button   wait 5 s: cancel   ⋯ close",
             Some(MapEdit::List { .. }) => "D-pad: select   A: choose   B: cancel",
-            None => "A: map by pressing a button   X: choose from a list   Y: reset   B: back   ⋯ close",
+            None => {
+                "A: map by pressing a button   X: choose from a list   Y: reset   B: back   R-stick: move   ⋯ close"
+            }
         },
-        Tab::Presets => "D-pad: select / change   A: change / do   B: back   LB/RB: tabs   ⋯ close",
+        Tab::Presets => "D-pad: select / change   A: change / do   B: back   LB/RB: tabs   R-stick: move   ⋯ close",
         Tab::Input => "Everything you press is shown here   LB + RB together: back   ⋯ close (reserved)",
     };
     let hpx = 12.5 * s;
