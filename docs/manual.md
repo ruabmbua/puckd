@@ -64,6 +64,12 @@ acceleration is off for the "puckd Mouse" device (see your desktop's setup page)
 All buttons can be rebound in `~/.config/puckd.toml` under `[desktop.buttons]`; see
 `puckd.example.toml`.
 
+The left stick can press keys instead of scrolling: set `stick_scroll_speed = 0` and bind
+`lstick_up`, `lstick_down`, `lstick_left` and `lstick_right`, e.g. to the arrow keys.
+
+With `scroll_circular = true` in `[desktop]`, circling on the left trackpad scrolls (clockwise
+= down), as in Steam's desktop layout. `scroll_circle_degrees` sets the turn per wheel notch.
+
 ## Gamepad mode
 
 Games see a regular game controller. The emulated controller is part of the

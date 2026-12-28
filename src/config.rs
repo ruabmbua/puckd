@@ -235,6 +235,10 @@ pub struct Desktop {
     pub liftoff_delay_ms: u64,
     pub natural_scroll: bool,
     pub horizontal_scroll: bool,
+    /// Scroll by circling on the left trackpad (clockwise = down) instead of swiping.
+    pub scroll_circular: bool,
+    /// Degrees of circling per wheel notch.
+    pub scroll_circle_degrees: f32,
     /// Right stick pointer speed in px/s at full deflection (0 = off).
     pub stick_pointer_speed: f32,
     /// Left stick scroll speed in wheel notches/s at full deflection (0 = off).
@@ -266,6 +270,8 @@ impl Default for Desktop {
             liftoff_delay_ms: 12,
             natural_scroll: false,
             horizontal_scroll: true,
+            scroll_circular: false,
+            scroll_circle_degrees: 20.0,
             stick_pointer_speed: 1200.0,
             stick_scroll_speed: 5.0,
             stick_deadzone: 0.15,
@@ -393,12 +399,10 @@ impl Config {
             }
         }
         for (k, v) in self.desktop.bindings() {
-            if k != "lt" && k != "rt" && btn::from_name(&k).is_none() {
+            if !crate::desktop::known_input(&k) {
                 return Err(format!("desktop.buttons: unknown button '{k}'"));
             }
-            if !matches!(v.to_ascii_lowercase().as_str(), "mode" | "osk") {
-                crate::keys::parse_combo(&v).map_err(|e| format!("desktop.buttons.{k}: {e}"))?;
-            }
+            crate::desktop::check_action(&v).map_err(|e| format!("desktop.buttons.{k}: {e}"))?;
         }
         Ok(())
     }
