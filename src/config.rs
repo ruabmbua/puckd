@@ -235,6 +235,10 @@ pub struct Desktop {
     pub liftoff_delay_ms: u64,
     pub natural_scroll: bool,
     pub horizontal_scroll: bool,
+    /// Scroll by circling on the left trackpad (clockwise = down) instead of swiping.
+    pub scroll_circular: bool,
+    /// Degrees of circling per wheel notch.
+    pub scroll_circle_degrees: f32,
     /// Right stick pointer speed in px/s at full deflection (0 = off).
     pub stick_pointer_speed: f32,
     /// Left stick scroll speed in wheel notches/s at full deflection (0 = off).
@@ -251,6 +255,9 @@ pub struct Desktop {
     /// Button bindings: protocol button name (or "lt"/"rt") -> key combo, mouse button,
     /// "mode" (switch modes) or "none". Merged over the defaults.
     pub buttons: BTreeMap<String, String>,
+    /// Use only `buttons`, without the defaults (the Steam-button layer).
+    #[serde(skip)]
+    pub bare: bool,
 }
 
 impl Default for Desktop {
@@ -266,6 +273,8 @@ impl Default for Desktop {
             liftoff_delay_ms: 12,
             natural_scroll: false,
             horizontal_scroll: true,
+            scroll_circular: false,
+            scroll_circle_degrees: 20.0,
             stick_pointer_speed: 1200.0,
             stick_scroll_speed: 5.0,
             stick_deadzone: 0.15,
@@ -274,6 +283,7 @@ impl Default for Desktop {
             gyro_mouse: false,
             gyro_speed: 12.0,
             buttons: BTreeMap::new(),
+            bare: false,
         }
     }
 }
@@ -301,8 +311,8 @@ pub const DEFAULT_DESKTOP_BUTTONS: &[(&str, &str)] = &[
 impl Desktop {
     /// Defaults merged with user bindings.
     pub fn bindings(&self) -> BTreeMap<String, String> {
-        let mut m: BTreeMap<String, String> =
-            DEFAULT_DESKTOP_BUTTONS.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
+        let defaults = if self.bare { &[][..] } else { DEFAULT_DESKTOP_BUTTONS };
+        let mut m: BTreeMap<String, String> = defaults.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
         for (k, v) in &self.buttons {
             m.insert(k.to_ascii_lowercase(), v.clone());
         }
@@ -349,6 +359,9 @@ pub struct Config {
     pub gamepad: Gamepad,
     pub desktop: Desktop,
     pub haptics: Haptics,
+    /// While the Steam button is held (both modes): input -> action, as in
+    /// `[desktop.buttons]`. The right pad and right stick move the pointer meanwhile.
+    pub steam_chords: BTreeMap<String, String>,
     /// Controller names by the controller's serial number (shown in the overlay, logs and
     /// status files), e.g. `FXA00000000AA = "Couch"`.
     pub names: BTreeMap<String, String>,
@@ -363,6 +376,17 @@ pub fn default_path() -> PathBuf {
 }
 
 impl Config {
+    /// Desktop settings of the Steam-button layer: only the chords and the pointer.
+    pub fn chord_desktop(&self) -> Desktop {
+        Desktop {
+            buttons: self.steam_chords.clone(),
+            bare: true,
+            stick_scroll_speed: 0.0,
+            gyro_mouse: false,
+            ..self.desktop.clone()
+        }
+    }
+
     /// Load the config. A missing file yields the defaults.
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = match std::fs::read_to_string(path) {
@@ -392,12 +416,12 @@ impl Config {
                 return Err(format!("gamepad.remap.{k}: unknown button '{v}'"));
             }
         }
-        for (k, v) in self.desktop.bindings() {
-            if k != "lt" && k != "rt" && btn::from_name(&k).is_none() {
-                return Err(format!("desktop.buttons: unknown button '{k}'"));
-            }
-            if !matches!(v.to_ascii_lowercase().as_str(), "mode" | "osk") {
-                crate::keys::parse_combo(&v).map_err(|e| format!("desktop.buttons.{k}: {e}"))?;
+        for (section, d) in [("desktop.buttons", self.desktop.clone()), ("steam_chords", self.chord_desktop())] {
+            for (k, v) in d.bindings() {
+                if !crate::desktop::known_input(&k) {
+                    return Err(format!("{section}: unknown button '{k}'"));
+                }
+                crate::desktop::check_action(&v).map_err(|e| format!("{section}.{k}: {e}"))?;
             }
         }
         Ok(())

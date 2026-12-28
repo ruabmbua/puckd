@@ -117,6 +117,15 @@ enum Action {
     Keys(Vec<u16>),
     Mode,
     Osk,
+    PowerOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,6 +133,120 @@ enum Source {
     Button(u32),
     LeftTrigger,
     RightTrigger,
+    LeftStick(Dir),
+}
+
+fn parse_source(name: &str) -> Option<Source> {
+    Some(match name {
+        "lt" => Source::LeftTrigger,
+        "rt" => Source::RightTrigger,
+        "lstick_up" => Source::LeftStick(Dir::Up),
+        "lstick_down" => Source::LeftStick(Dir::Down),
+        "lstick_left" => Source::LeftStick(Dir::Left),
+        "lstick_right" => Source::LeftStick(Dir::Right),
+        n => Source::Button(btn::from_name(n)?),
+    })
+}
+
+/// "hold:<ms>:<action>" acts only after the input was held that long.
+fn parse_action(v: &str) -> Result<(Option<Action>, Duration), String> {
+    if let Some(rest) = v.strip_prefix("hold:") {
+        let (ms, act) = rest.split_once(':').ok_or("expected hold:<ms>:<action>")?;
+        let ms: u64 = ms.parse().map_err(|_| format!("bad hold time '{ms}'"))?;
+        return Ok((parse_action(act)?.0, Duration::from_millis(ms)));
+    }
+    let act = match v.to_ascii_lowercase().as_str() {
+        "mode" => Some(Action::Mode),
+        "osk" => Some(Action::Osk),
+        "poweroff" => Some(Action::PowerOff),
+        _ => Some(keys::parse_combo(v)?).filter(|c| !c.is_empty()).map(Action::Keys),
+    };
+    Ok((act, Duration::ZERO))
+}
+
+pub fn known_input(name: &str) -> bool {
+    parse_source(name).is_some()
+}
+
+pub fn check_action(v: &str) -> Result<(), String> {
+    parse_action(v).map(|_| ())
+}
+
+/// Stick deflection that presses a direction, and the (lower) one that lets go again.
+const STICK_ON: f32 = 12000.0;
+const STICK_OFF: f32 = 9000.0;
+
+/// The direction a stick points in (one at a time: the dominant axis).
+fn stick_dir(x: i16, y: i16, was_on: bool) -> Option<Dir> {
+    let (x, y) = (x as f32, y as f32);
+    if x.abs().max(y.abs()) < if was_on { STICK_OFF } else { STICK_ON } {
+        return None;
+    }
+    Some(match (y.abs() >= x.abs(), y > 0.0, x > 0.0) {
+        (true, true, _) => Dir::Up,
+        (true, false, _) => Dir::Down,
+        (false, _, true) => Dir::Right,
+        (false, _, false) => Dir::Left,
+    })
+}
+
+/// Entering or leaving the Steam-button layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerEdge {
+    Enter,
+    Leave,
+}
+
+/// Tracks the Steam button. What is held while the layer changes stays out of the new
+/// layer until released, so no press acts in both.
+#[derive(Debug, Default)]
+pub struct SteamLayer {
+    active: bool,
+    buttons: u32,
+    /// lt, rt, left stick, right stick
+    analog: [bool; 4],
+}
+
+const TOUCHES: u32 =
+    btn::RPAD_TOUCH | btn::LPAD_TOUCH | btn::LSTICK_TOUCH | btn::RSTICK_TOUCH | btn::LGRIP_TOUCH | btn::RGRIP_TOUCH;
+
+impl SteamLayer {
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Returns the state to use (Steam itself and carried-over input removed).
+    pub fn step(&mut self, st: &State) -> (State, Option<LayerEdge>) {
+        let far = |x: i16, y: i16| (x as i32).abs().max((y as i32).abs()) > 6000;
+        let engaged = [st.lt > 3000, st.rt > 3000, far(st.lx, st.ly), far(st.rx, st.ry)];
+        self.buttons &= st.buttons;
+        for (a, e) in self.analog.iter_mut().zip(engaged) {
+            *a &= e;
+        }
+        let steam = st.buttons & btn::STEAM != 0;
+        let mut edge = None;
+        if steam != self.active {
+            self.active = steam;
+            edge = Some(if steam { LayerEdge::Enter } else { LayerEdge::Leave });
+            self.buttons = st.buttons & !TOUCHES;
+            self.analog = engaged;
+        }
+        let mut s = *st;
+        s.buttons &= !(self.buttons | btn::STEAM);
+        if self.analog[0] {
+            s.lt = 0;
+        }
+        if self.analog[1] {
+            s.rt = 0;
+        }
+        if self.analog[2] {
+            (s.lx, s.ly) = (0, 0);
+        }
+        if self.analog[3] {
+            (s.rx, s.ry) = (0, 0);
+        }
+        (s, edge)
+    }
 }
 
 /// Haptic feedback requested by desktop handling.
@@ -141,6 +264,7 @@ pub enum Feedback {
 pub struct Outcome {
     pub toggle_mode: bool,
     pub toggle_osk: bool,
+    pub power_off: bool,
     pub feedback: Vec<Feedback>,
 }
 
@@ -158,7 +282,7 @@ fn source_side(src: Source) -> Side {
         | btn::DPAD_LEFT
         | btn::DPAD_RIGHT;
     match src {
-        Source::LeftTrigger => Side::Left,
+        Source::LeftTrigger | Source::LeftStick(_) => Side::Left,
         Source::RightTrigger => Side::Right,
         Source::Button(b) if b & LEFT != 0 => Side::Left,
         Source::Button(_) => Side::Right,
@@ -255,6 +379,16 @@ impl PadTrack {
     }
 }
 
+/// Degrees turned around the pad's center, counter-clockwise positive (Y is up). Nothing
+/// near the center, where a small move would be a large angle.
+fn turned(from: (f32, f32), to: (f32, f32)) -> f32 {
+    let r = |p: (f32, f32)| (p.0 * p.0 + p.1 * p.1).sqrt();
+    if r(from).min(r(to)) < 5000.0 {
+        return 0.0;
+    }
+    (from.0 * to.1 - from.1 * to.0).atan2(from.0 * to.0 + from.1 * to.1).to_degrees()
+}
+
 /// Distance from the click point (pad units, ~4.5% of the pad) before a held click starts
 /// dragging. A thumb holding a click in place wanders up to ~2600 (measured).
 const DRAG_START: f32 = 3000.0;
@@ -278,6 +412,10 @@ fn press_scale(pressure: u16) -> f32 {
 pub struct DesktopState {
     bindings: Vec<(Source, Action)>,
     active: Vec<bool>,
+    /// How long each input must be held before it acts, and since when it is held.
+    delays: Vec<Duration>,
+    since: Vec<Option<Instant>>,
+    lstick_on: bool,
     lt_on: bool,
     rt_on: bool,
     last: Option<Instant>,
@@ -298,29 +436,19 @@ pub struct DesktopState {
 impl DesktopState {
     pub fn new(cfg: &config::Desktop) -> Self {
         let mut bindings = Vec::new();
+        let mut delays = Vec::new();
         for (k, v) in cfg.bindings() {
-            let src = match k.as_str() {
-                "lt" => Source::LeftTrigger,
-                "rt" => Source::RightTrigger,
-                n => match btn::from_name(n) {
-                    Some(b) => Source::Button(b),
-                    None => continue,
-                },
-            };
-            let act = match v.to_ascii_lowercase().as_str() {
-                "mode" => Action::Mode,
-                "osk" => Action::Osk,
-                _ => match keys::parse_combo(&v) {
-                    Ok(c) if !c.is_empty() => Action::Keys(c),
-                    _ => continue,
-                },
-            };
+            let (Some(src), Ok((Some(act), delay))) = (parse_source(&k), parse_action(&v)) else { continue };
             bindings.push((src, act));
+            delays.push(delay);
         }
         let n = bindings.len();
         Self {
             bindings,
             active: vec![false; n],
+            delays,
+            since: vec![None; n],
+            lstick_on: false,
             lt_on: false,
             rt_on: false,
             last: None,
@@ -352,6 +480,8 @@ impl DesktopState {
             }
         }
         dev.sync();
+        self.since.fill(None);
+        self.lstick_on = false;
         self.gliding = false;
         self.vel = (0.0, 0.0);
         self.rpad = PadTrack::default();
@@ -447,13 +577,22 @@ impl DesktopState {
         let rt = st.rt as f32;
         self.lt_on = if self.lt_on { lt > thr - hyst } else { lt > thr };
         self.rt_on = if self.rt_on { rt > thr - hyst } else { rt > thr };
+        let ldir = stick_dir(st.lx, st.ly, self.lstick_on);
+        self.lstick_on = ldir.is_some();
         for i in 0..self.bindings.len() {
             let pressed = match (self.bindings[i].0, only) {
                 (Source::Button(bit), Some(m)) if bit & m == 0 => false,
-                (Source::LeftTrigger | Source::RightTrigger, Some(_)) => false,
+                (Source::LeftTrigger | Source::RightTrigger | Source::LeftStick(_), Some(_)) => false,
                 (Source::Button(bit), _) => b & bit != 0,
                 (Source::LeftTrigger, None) => self.lt_on,
                 (Source::RightTrigger, None) => self.rt_on,
+                (Source::LeftStick(d), None) => ldir == Some(d),
+            };
+            let pressed = if pressed {
+                now.duration_since(*self.since[i].get_or_insert(now)) >= self.delays[i]
+            } else {
+                self.since[i] = None;
+                false
             };
             if pressed == self.active[i] {
                 continue;
@@ -480,6 +619,7 @@ impl DesktopState {
                 }
                 Action::Mode => out.toggle_mode |= pressed,
                 Action::Osk => out.toggle_osk |= pressed,
+                Action::PowerOff => out.power_off |= pressed,
             }
         }
 
@@ -571,6 +711,7 @@ impl DesktopState {
             if !self.lpad.touching {
                 self.lpad = PadTrack::start(lraw, now);
             } else {
+                let from = self.lpad.pos;
                 let (d, speed) = self.lpad.step(lraw, dt, cfg.smoothing);
                 let press = if b & btn::LPAD_CLICK != 0 { 1.0 } else { press_scale(st.lpad_pressure) };
                 let k = if frozen { 0.0 } else { rest_scale(speed) * press };
@@ -579,7 +720,14 @@ impl DesktopState {
                 let accel = 1.0 + cfg.scroll_accel.max(0.0) * ((speed - 40_000.0) / 80_000.0).clamp(0.0, 4.0);
                 let s = 120.0 / 10000.0 * cfg.scroll_speed * accel * k * if cfg.natural_scroll { -1.0 } else { 1.0 };
                 let h = if cfg.horizontal_scroll { d.0 * s } else { 0.0 };
-                if let Some((v, h)) = self.lpad.delay((d.1 * s, h), delay) {
+                let scroll = if cfg.scroll_circular {
+                    let dir = if cfg.natural_scroll { -1.0 } else { 1.0 };
+                    let per_deg = 120.0 / cfg.scroll_circle_degrees.max(1.0);
+                    (turned(from, self.lpad.pos) * per_deg * cfg.scroll_speed * k * dir, 0.0)
+                } else {
+                    (d.1 * s, h)
+                };
+                if let Some((v, h)) = self.lpad.delay(scroll, delay) {
                     self.emit_scroll(dev, v, h, &mut out, hcfg.scroll_ticks);
                 }
             }
@@ -647,6 +795,119 @@ mod tests {
         assert_eq!(w.add(-130.0), (-130, -1));
         assert_eq!(w.add(0.5), (0, 0));
         assert_eq!(w.add(0.6), (1, 0));
+    }
+
+    fn key_events(dev: &mut DesktopDevices) -> Vec<(i32, i32)> {
+        dev.trace.as_mut().unwrap().drain(..).filter(|e| e.1 == "key").map(|e| (e.2, e.3)).collect()
+    }
+
+    fn chord_cfg(pairs: &[(&str, &str)]) -> config::Desktop {
+        let steam_chords = pairs.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
+        let c = config::Config { steam_chords, ..Default::default() };
+        c.validate().unwrap();
+        c.chord_desktop()
+    }
+
+    #[test]
+    fn chords_stick_hold_and_power_off() {
+        let cfg = chord_cfg(&[
+            ("lstick_up", "KEY_VOLUMEUP"),
+            ("lstick_down", "KEY_VOLUMEDOWN"),
+            ("b", "hold:2400:super+w"),
+            ("y", "poweroff"),
+        ]);
+        let h = config::Haptics { enabled: false, ..Default::default() };
+        let mut dev = DesktopDevices::recorder();
+        let mut d = DesktopState::new(&cfg);
+        let t0 = Instant::now();
+        let at = |d: &mut DesktopState, dev: &mut DesktopDevices, ms: u64, st: State| {
+            d.update(&st, t0 + Duration::from_millis(ms), &cfg, &h, dev, None)
+        };
+        // Stick up: volume up stays held (the desktop repeats it); diagonals pick one axis.
+        at(&mut d, &mut dev, 0, State { ly: 30000, lx: 9000, ..Default::default() });
+        at(&mut d, &mut dev, 4, State { ly: 10000, ..Default::default() });
+        assert_eq!(key_events(&mut dev), [(115, 1)]);
+        at(&mut d, &mut dev, 8, State { ly: -30000, ..Default::default() });
+        let mut ev = key_events(&mut dev);
+        ev.sort();
+        assert_eq!(ev, [(114, 1), (115, 0)]);
+        at(&mut d, &mut dev, 12, State::default());
+        assert_eq!(key_events(&mut dev), [(114, 0)]);
+        // A short B does nothing (nor any default binding); a long one acts once.
+        let b = State { buttons: btn::B, ..Default::default() };
+        at(&mut d, &mut dev, 100, b);
+        at(&mut d, &mut dev, 2400, b);
+        at(&mut d, &mut dev, 2410, State::default());
+        assert!(key_events(&mut dev).is_empty());
+        at(&mut d, &mut dev, 3000, b);
+        at(&mut d, &mut dev, 5400, b);
+        at(&mut d, &mut dev, 5500, b);
+        at(&mut d, &mut dev, 5600, State::default());
+        assert_eq!(key_events(&mut dev).len(), 4);
+        let y = State { buttons: btn::Y, ..Default::default() };
+        assert!(at(&mut d, &mut dev, 6000, y).power_off);
+        assert!(!at(&mut d, &mut dev, 6004, y).power_off);
+    }
+
+    #[test]
+    fn steam_layer_keeps_held_input_out() {
+        let mut l = SteamLayer::default();
+        let st = |buttons, ly, rt| State { buttons, ly, rt, ..Default::default() };
+        // Running in a game (stick up, A held), then Steam: neither reaches the chords.
+        assert_eq!(l.step(&st(btn::A, 30000, 0)), (st(btn::A, 30000, 0), None));
+        assert_eq!(l.step(&st(btn::A | btn::STEAM, 30000, 0)), (State::default(), Some(LayerEdge::Enter)));
+        // Centered, then up again: now it is a chord. Steam itself is never passed on.
+        assert_eq!(l.step(&st(btn::STEAM, 0, 0)).0, State::default());
+        assert_eq!(l.step(&st(btn::STEAM | btn::X, 30000, 20000)).0, st(btn::X, 30000, 20000));
+        // Steam released first: the rest stays hidden from the game until let go.
+        assert_eq!(l.step(&st(btn::X, 30000, 20000)), (State::default(), Some(LayerEdge::Leave)));
+        assert_eq!(l.step(&st(0, 0, 0)), (State::default(), None));
+        assert_eq!(l.step(&st(btn::X, 30000, 20000)).0, st(btn::X, 30000, 20000));
+        // A thumb resting on a pad keeps working in both layers.
+        assert_eq!(l.step(&st(btn::STEAM | btn::RPAD_TOUCH, 0, 0)).0.buttons, btn::RPAD_TOUCH);
+    }
+
+    #[test]
+    fn circular_scroll() {
+        let cfg = config::Desktop { scroll_circular: true, ..Default::default() };
+        let h = config::Haptics { enabled: false, ..Default::default() };
+        // One turn per second at radius `r`, plus a swipe through the center.
+        let run = |r: f32, dir: f32| {
+            let mut dev = DesktopDevices::recorder();
+            let mut d = DesktopState::new(&cfg);
+            let t0 = Instant::now();
+            for i in 0..=250u32 {
+                let a = dir * i as f32 / 250.0 * std::f32::consts::TAU;
+                let (x, y) = ((r * a.cos()) as i16, (r * a.sin()) as i16);
+                let st = State { buttons: btn::LPAD_TOUCH, lpad_x: x, lpad_y: y, ..Default::default() };
+                d.update(&st, t0 + Duration::from_millis(4 * i as u64), &cfg, &h, &mut dev, None);
+            }
+            let t = dev.trace.unwrap();
+            assert!(t.iter().all(|e| e.1 == "wheel" && e.3 == 0));
+            t.iter().map(|e| e.2).sum::<i32>() as f32 / 120.0
+        };
+        // 18 notches of 20 degrees (a little less: smoothing lag and the held-back samples).
+        let down = run(22000.0, -1.0);
+        assert!((-18.0..-15.0).contains(&down), "clockwise: {down}");
+        assert!((15.0..18.0).contains(&run(22000.0, 1.0)));
+        assert_eq!(run(3000.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn left_stick_arrows() {
+        let mut cfg = config::Desktop { stick_scroll_speed: 0.0, ..Default::default() };
+        cfg.buttons.insert("lstick_right".into(), "right".into());
+        let h = config::Haptics { enabled: false, ..Default::default() };
+        let mut dev = DesktopDevices::recorder();
+        let mut d = DesktopState::new(&cfg);
+        let st = State { lx: 30000, ..Default::default() };
+        // Not in gamepad mode (`only`), where the stick belongs to the game.
+        d.update(&st, Instant::now(), &cfg, &h, &mut dev, Some(0));
+        assert!(key_events(&mut dev).is_empty());
+        d.update(&st, Instant::now(), &cfg, &h, &mut dev, None);
+        assert_eq!(key_events(&mut dev), [(106, 1)]);
+        d.release_all(&mut dev);
+        assert_eq!(key_events(&mut dev), [(106, 0)]);
     }
 
     fn moved(dev: &mut DesktopDevices) -> i32 {

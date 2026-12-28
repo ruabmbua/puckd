@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
-use crate::config::{Config, Mode, Profile};
-use crate::desktop::{DesktopDevices, DesktopState, Feedback};
+use crate::config::{self, Config, Mode, Profile};
+use crate::desktop::{DesktopDevices, DesktopState, Feedback, LayerEdge, SteamLayer};
 use crate::gamepad::Gamepad;
 use crate::hid::{HidDevice, HidInfo};
 use crate::osk::{self, Overlay};
@@ -40,6 +40,10 @@ pub struct Slot {
     pub mode: Mode,
     pad: Option<Gamepad>,
     desk: DesktopState,
+    /// The Steam-button layer: its own bindings and pointer, in both modes.
+    layer: SteamLayer,
+    chord_desk: DesktopState,
+    chord_cfg: config::Desktop,
     switch_bit: u32,
     switch: SwitchButton,
     last_keepalive: Option<Instant>,
@@ -121,6 +125,9 @@ impl Slot {
             mode: cfg.general.start_mode,
             pad: None,
             desk: DesktopState::new(&cfg.desktop),
+            layer: SteamLayer::default(),
+            chord_desk: DesktopState::new(&cfg.chord_desktop()),
+            chord_cfg: cfg.chord_desktop(),
             switch_bit: btn::from_name(&cfg.general.switch_button).unwrap_or(btn::MENU),
             switch: SwitchButton::default(),
             last_keepalive: None,
@@ -197,6 +204,9 @@ impl Slot {
         self.update_name(cfg);
         self.desk.release_all(desk);
         self.desk = DesktopState::new(&cfg.desktop);
+        self.chord_desk.release_all(desk);
+        self.chord_cfg = cfg.chord_desktop();
+        self.chord_desk = DesktopState::new(&self.chord_cfg);
         self.switch_bit = btn::from_name(&cfg.general.switch_button).unwrap_or(btn::MENU);
         self.switch = SwitchButton::default();
         let key = pad_key(cfg);
@@ -294,6 +304,7 @@ impl Slot {
         if takes_over {
             info!("{}: {name} took over the controller", self.label());
             self.desk.release_all(desk);
+            self.chord_desk.release_all(desk);
             self.switch = SwitchButton::default();
             self.toast = Some(osk::Toast {
                 title: format!("{} has {}", osk::cut(&name), self.which()),
@@ -605,6 +616,8 @@ impl Slot {
         self.clone = None;
         self.client = None;
         self.desk.release_all(desk);
+        self.chord_desk.release_all(desk);
+        self.layer = SteamLayer::default();
         self.switch = SwitchButton::default();
         self.rumble_sent = (0, 0);
         self.last_state = None;
@@ -695,6 +708,27 @@ impl Slot {
         (buttons & !bit) | if tapping { bit } else { 0 }
     }
 
+    /// The Steam button is held: chords and the pointer, nothing for the overlay or a game.
+    fn chords(&mut self, s: &State, now: Instant, cfg: &Config, desk: &mut DesktopDevices, osk: &mut Overlay) {
+        let mut s = *s;
+        s.buttons &= !btn::LPAD_TOUCH; // no scrolling here
+        let out = self.chord_desk.update(&s, now, &self.chord_cfg, &cfg.haptics, desk, None);
+        for f in out.feedback {
+            self.feedback(f, cfg, now);
+        }
+        if out.toggle_mode {
+            self.toggle_mode(cfg, desk, now);
+        }
+        if out.toggle_osk {
+            self.toggle_osk(osk, cfg, desk);
+        }
+        if out.power_off
+            && let Err(e) = self.power_off()
+        {
+            warn!("{}: turning off: {e}", self.label());
+        }
+    }
+
     /// Send a state where it belongs (overlay, desktop mode, gamepad). Returns the buttons
     /// the game gets in gamepad mode, None when the game should see a neutral controller.
     fn route(
@@ -705,6 +739,35 @@ impl Slot {
         desk: &mut DesktopDevices,
         osk: &mut Overlay,
     ) -> Option<u32> {
+        let layered;
+        let st = if cfg.steam_chords.is_empty() {
+            st
+        } else {
+            let (s, edge) = self.layer.step(st);
+            match edge {
+                Some(LayerEdge::Enter) => {
+                    // Let go of everything the current mode (or the overlay) holds.
+                    if let Some(p) = &mut self.pad {
+                        let _ = p.neutral();
+                    }
+                    self.desk.release_all(desk);
+                    self.switch = SwitchButton::default();
+                    if osk.is_open_for(&self.info.node) {
+                        osk.input(&State::default(), &State::default());
+                    }
+                }
+                Some(LayerEdge::Leave) => self.chord_desk.release_all(desk),
+                None => {}
+            }
+            if self.layer.active() {
+                self.chords(&s, now, cfg, desk, osk);
+                self.prev_buttons = s.buttons;
+                self.last_state = Some(s);
+                return None;
+            }
+            layered = s;
+            &layered
+        };
         let mut s = *st;
         s.buttons = self.filter_switch(st.buttons, now, cfg, desk);
         let osk_bit = btn::from_name(&cfg.general.osk_button).unwrap_or(0);
