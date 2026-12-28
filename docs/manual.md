@@ -79,6 +79,18 @@ With the Xbox controllers, the trackpads still move the mouse and scroll in game
 (*Trackpads as mouse in gamepad mode*, on by default). Turn it off in a preset if a game
 reacts badly to the moving cursor.
 
+The trackpads can also act as gamepad controls with the Xbox controllers. In `[gamepad]` (or a
+preset file):
+
+- `rpad_stick = true`: the right trackpad is the right stick; the thumb's position is the
+  stick's position. Whichever of the pad and the stick is further out wins.
+- `lpad_dpad = true`: clicking the left trackpad presses the d-pad towards the thumb (8
+  directions).
+- `lstick_deadzone = 7199`: inner deadzone of the left stick (0 to 32767), for games
+  without their own.
+
+Set `trackpad_mouse = false` with them, else the trackpads move the mouse as well.
+
 Rumble works in games through the normal force-feedback interface.
 
 ## The overlay

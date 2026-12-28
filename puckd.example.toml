@@ -39,6 +39,9 @@ motion = "auto"            # motion sensor device: "auto" (extended only), "on",
 rumble_strength = 1.0
 rumble_swap = false
 trackpad_mouse = true      # Xbox profiles: trackpads still move the mouse / scroll in gamepad mode
+rpad_stick = false         # Xbox profiles: right trackpad = right stick (set trackpad_mouse = false)
+lpad_dpad = false          # Xbox profiles: click the left trackpad = d-pad towards the thumb
+lstick_deadzone = 0        # inner deadzone of the left stick, 0..32767
 # name = "My Pad"          # override the device name
 
 [gamepad.remap]
