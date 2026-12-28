@@ -209,6 +209,7 @@ impl Slot {
             let g = &cfg.gamepad;
             p.set_rumble(g.rumble_strength, g.rumble_swap);
             p.set_remap(&g.remap);
+            p.set_layout(g);
         }
         self.last_keepalive = None;
         self.chord = Chord::new(chord_bits(cfg));

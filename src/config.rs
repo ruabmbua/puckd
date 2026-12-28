@@ -184,6 +184,12 @@ pub struct Gamepad {
     /// In gamepad mode, let the trackpads move the mouse and scroll (as in desktop mode)
     /// when the emulated controller has no trackpads of its own (the Xbox profiles).
     pub trackpad_mouse: bool,
+    /// Xbox profiles: the right trackpad acts as the right stick (thumb position = stick).
+    pub rpad_stick: bool,
+    /// Xbox profiles: clicking the left trackpad presses the d-pad towards the thumb.
+    pub lpad_dpad: bool,
+    /// Inner deadzone of the left stick (0..32767; Steam's unit), rescaled beyond it.
+    pub lstick_deadzone: u16,
     /// Override the device name (keeps the profile's ids).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -198,6 +204,9 @@ impl Default for Gamepad {
             rumble_swap: false,
             remap: BTreeMap::new(),
             trackpad_mouse: true,
+            rpad_stick: false,
+            lpad_dpad: false,
+            lstick_deadzone: 0,
             name: None,
         }
     }

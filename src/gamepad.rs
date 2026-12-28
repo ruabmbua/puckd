@@ -161,6 +161,73 @@ pub struct Gamepad {
     imu_ts_us: u64,
     rumble_strength: f32,
     rumble_swap: bool,
+    layout: PadLayout,
+}
+
+/// How trackpads and the left stick feed an Xbox pad (`[gamepad]` rpad_stick, ...).
+#[derive(Debug, Clone, Copy, Default)]
+struct PadLayout {
+    rpad_stick: bool,
+    lpad_dpad: bool,
+    lstick_deadzone: f32,
+}
+
+impl PadLayout {
+    fn new(cfg: &config::Gamepad) -> Self {
+        let xbox = cfg.profile != Profile::Extended;
+        Self {
+            rpad_stick: cfg.rpad_stick && xbox,
+            lpad_dpad: cfg.lpad_dpad && xbox,
+            lstick_deadzone: cfg.lstick_deadzone.min(30000) as f32,
+        }
+    }
+
+    /// Inner deadzone, the rest rescaled to the full range.
+    fn left_stick(&self, x: i16, y: i16) -> (i16, i16) {
+        let dz = self.lstick_deadzone;
+        let (fx, fy) = (x as f32, y as f32);
+        let m = (fx * fx + fy * fy).sqrt();
+        if dz <= 0.0 {
+            return (x, y);
+        }
+        if m <= dz {
+            return (0, 0);
+        }
+        let k = (m - dz) / (32767.0 - dz) * 32767.0 / m;
+        ((fx * k) as i16, (fy * k) as i16)
+    }
+
+    /// The right stick, or the thumb's position on the right pad if that is further out.
+    fn right_stick(&self, st: &State) -> (i16, i16) {
+        let far = |x: i16, y: i16| (x as i64).pow(2) + (y as i64).pow(2);
+        if self.rpad_stick && st.buttons & btn::RPAD_TOUCH != 0 && far(st.rpad_x, st.rpad_y) > far(st.rx, st.ry) {
+            (st.rpad_x, st.rpad_y)
+        } else {
+            (st.rx, st.ry)
+        }
+    }
+
+    /// D-pad bits for a click on the left pad: 8 directions, nothing near the center.
+    fn dpad(&self, st: &State) -> u32 {
+        if !self.lpad_dpad || st.buttons & btn::LPAD_CLICK == 0 {
+            return 0;
+        }
+        let (x, y) = (st.lpad_x as f32, st.lpad_y as f32);
+        let m = (x * x + y * y).sqrt();
+        if m < 6000.0 {
+            return 0;
+        }
+        let k = 0.3827 * m; // sin 22.5°
+        let mut b = 0;
+        for (on, bit) in
+            [(y > k, btn::DPAD_UP), (y < -k, btn::DPAD_DOWN), (x < -k, btn::DPAD_LEFT), (x > k, btn::DPAD_RIGHT)]
+        {
+            if on {
+                b |= bit;
+            }
+        }
+        b
+    }
 }
 
 fn remap_table(m: &std::collections::BTreeMap<String, String>) -> Vec<(u32, u32)> {
@@ -199,6 +266,7 @@ impl Gamepad {
             imu_ts_us: 0,
             rumble_strength: cfg.rumble_strength.max(0.0),
             rumble_swap: cfg.rumble_swap,
+            layout: PadLayout::new(cfg),
         })
     }
 
@@ -226,7 +294,9 @@ impl Gamepad {
 
     /// Push one controller state to the virtual pad (and motion device).
     pub fn update(&mut self, st: &State) -> io::Result<()> {
-        let b = self.remapped(st.buttons);
+        let b = self.remapped(st.buttons) | self.layout.dpad(st);
+        let (slx, sly) = self.layout.left_stick(st.lx, st.ly);
+        let (srx, sry) = self.layout.right_stick(st);
         let on = |bit: u32| b & bit != 0;
         let d = &mut self.dev;
 
@@ -243,10 +313,10 @@ impl Gamepad {
         d.key(BTN_THUMBL, on(btn::L3));
         d.key(BTN_THUMBR, on(btn::R3));
 
-        d.abs(ABS_X, st.lx as i32);
-        d.abs(ABS_Y, neg(st.ly));
-        d.abs(ABS_RX, st.rx as i32);
-        d.abs(ABS_RY, neg(st.ry));
+        d.abs(ABS_X, slx as i32);
+        d.abs(ABS_Y, neg(sly));
+        d.abs(ABS_RX, srx as i32);
+        d.abs(ABS_RY, neg(sry));
         let (lt, rt) = (st.lt.max(0) as i32, st.rt.max(0) as i32);
 
         let hx = on(btn::DPAD_RIGHT) as i32 - on(btn::DPAD_LEFT) as i32;
@@ -371,6 +441,10 @@ impl Gamepad {
         self.remap = remap_table(m);
     }
 
+    pub fn set_layout(&mut self, cfg: &config::Gamepad) {
+        self.layout = PadLayout::new(cfg);
+    }
+
     pub fn set_rumble(&mut self, strength: f32, swap: bool) {
         self.rumble_strength = strength.max(0.0);
         self.rumble_swap = swap;
@@ -382,5 +456,32 @@ impl Gamepad {
         let k = self.rumble_strength;
         let sc = |v: u16| ((v as f32 * k).round() as u32).min(0xffff) as u16;
         if self.rumble_swap { (sc(w), sc(s)) } else { (sc(s), sc(w)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pads_and_deadzone() {
+        let cfg = config::Gamepad { rpad_stick: true, lpad_dpad: true, lstick_deadzone: 7199, ..Default::default() };
+        let l = PadLayout::new(&cfg);
+        assert_eq!(l.left_stick(5000, 5000), (0, 0));
+        assert_eq!(l.left_stick(32767, 0), (32767, 0));
+        assert!(l.left_stick(0, -8000).1 > -1200);
+        assert_eq!(PadLayout::default().left_stick(100, -32768), (100, -32768));
+
+        let st = State { rpad_x: 20000, rpad_y: -9000, rx: 500, ..Default::default() };
+        assert_eq!(l.right_stick(&st), (500, 0)); // not touched
+        assert_eq!(l.right_stick(&State { buttons: btn::RPAD_TOUCH, ..st }), (20000, -9000));
+
+        let at = |x, y, buttons| State { lpad_x: x, lpad_y: y, buttons, ..Default::default() };
+        assert_eq!(l.dpad(&at(0, 30000, btn::LPAD_TOUCH)), 0); // needs a click
+        assert_eq!(l.dpad(&at(3000, 30000, btn::LPAD_CLICK)), btn::DPAD_UP);
+        assert_eq!(l.dpad(&at(-20000, -20000, btn::LPAD_CLICK)), btn::DPAD_DOWN | btn::DPAD_LEFT);
+        assert_eq!(l.dpad(&at(1000, 1000, btn::LPAD_CLICK)), 0);
+        let ext = config::Gamepad { profile: Profile::Extended, ..cfg };
+        assert_eq!(PadLayout::new(&ext).dpad(&at(0, 30000, btn::LPAD_CLICK)), 0);
     }
 }
