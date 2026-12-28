@@ -117,6 +117,7 @@ enum Action {
     Keys(Vec<u16>),
     Mode,
     Osk,
+    PowerOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,12 +148,20 @@ fn parse_source(name: &str) -> Option<Source> {
     })
 }
 
-fn parse_action(v: &str) -> Result<Option<Action>, String> {
-    Ok(match v.to_ascii_lowercase().as_str() {
+/// "hold:<ms>:<action>" acts only after the input was held that long.
+fn parse_action(v: &str) -> Result<(Option<Action>, Duration), String> {
+    if let Some(rest) = v.strip_prefix("hold:") {
+        let (ms, act) = rest.split_once(':').ok_or("expected hold:<ms>:<action>")?;
+        let ms: u64 = ms.parse().map_err(|_| format!("bad hold time '{ms}'"))?;
+        return Ok((parse_action(act)?.0, Duration::from_millis(ms)));
+    }
+    let act = match v.to_ascii_lowercase().as_str() {
         "mode" => Some(Action::Mode),
         "osk" => Some(Action::Osk),
+        "poweroff" => Some(Action::PowerOff),
         _ => Some(keys::parse_combo(v)?).filter(|c| !c.is_empty()).map(Action::Keys),
-    })
+    };
+    Ok((act, Duration::ZERO))
 }
 
 pub fn known_input(name: &str) -> bool {
@@ -181,6 +190,65 @@ fn stick_dir(x: i16, y: i16, was_on: bool) -> Option<Dir> {
     })
 }
 
+/// Entering or leaving the Steam-button layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerEdge {
+    Enter,
+    Leave,
+}
+
+/// Tracks the Steam button. What is held while the layer changes stays out of the new
+/// layer until released, so no press acts in both.
+#[derive(Debug, Default)]
+pub struct SteamLayer {
+    active: bool,
+    buttons: u32,
+    /// lt, rt, left stick, right stick
+    analog: [bool; 4],
+}
+
+const TOUCHES: u32 =
+    btn::RPAD_TOUCH | btn::LPAD_TOUCH | btn::LSTICK_TOUCH | btn::RSTICK_TOUCH | btn::LGRIP_TOUCH | btn::RGRIP_TOUCH;
+
+impl SteamLayer {
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Returns the state to use (Steam itself and carried-over input removed).
+    pub fn step(&mut self, st: &State) -> (State, Option<LayerEdge>) {
+        let far = |x: i16, y: i16| (x as i32).abs().max((y as i32).abs()) > 6000;
+        let engaged = [st.lt > 3000, st.rt > 3000, far(st.lx, st.ly), far(st.rx, st.ry)];
+        self.buttons &= st.buttons;
+        for (a, e) in self.analog.iter_mut().zip(engaged) {
+            *a &= e;
+        }
+        let steam = st.buttons & btn::STEAM != 0;
+        let mut edge = None;
+        if steam != self.active {
+            self.active = steam;
+            edge = Some(if steam { LayerEdge::Enter } else { LayerEdge::Leave });
+            self.buttons = st.buttons & !TOUCHES;
+            self.analog = engaged;
+        }
+        let mut s = *st;
+        s.buttons &= !(self.buttons | btn::STEAM);
+        if self.analog[0] {
+            s.lt = 0;
+        }
+        if self.analog[1] {
+            s.rt = 0;
+        }
+        if self.analog[2] {
+            (s.lx, s.ly) = (0, 0);
+        }
+        if self.analog[3] {
+            (s.rx, s.ry) = (0, 0);
+        }
+        (s, edge)
+    }
+}
+
 /// Haptic feedback requested by desktop handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
@@ -196,6 +264,7 @@ pub enum Feedback {
 pub struct Outcome {
     pub toggle_mode: bool,
     pub toggle_osk: bool,
+    pub power_off: bool,
     pub feedback: Vec<Feedback>,
 }
 
@@ -343,6 +412,9 @@ fn press_scale(pressure: u16) -> f32 {
 pub struct DesktopState {
     bindings: Vec<(Source, Action)>,
     active: Vec<bool>,
+    /// How long each input must be held before it acts, and since when it is held.
+    delays: Vec<Duration>,
+    since: Vec<Option<Instant>>,
     lstick_on: bool,
     lt_on: bool,
     rt_on: bool,
@@ -364,14 +436,18 @@ pub struct DesktopState {
 impl DesktopState {
     pub fn new(cfg: &config::Desktop) -> Self {
         let mut bindings = Vec::new();
+        let mut delays = Vec::new();
         for (k, v) in cfg.bindings() {
-            let (Some(src), Ok(Some(act))) = (parse_source(&k), parse_action(&v)) else { continue };
+            let (Some(src), Ok((Some(act), delay))) = (parse_source(&k), parse_action(&v)) else { continue };
             bindings.push((src, act));
+            delays.push(delay);
         }
         let n = bindings.len();
         Self {
             bindings,
             active: vec![false; n],
+            delays,
+            since: vec![None; n],
             lstick_on: false,
             lt_on: false,
             rt_on: false,
@@ -404,6 +480,7 @@ impl DesktopState {
             }
         }
         dev.sync();
+        self.since.fill(None);
         self.lstick_on = false;
         self.gliding = false;
         self.vel = (0.0, 0.0);
@@ -511,6 +588,12 @@ impl DesktopState {
                 (Source::RightTrigger, None) => self.rt_on,
                 (Source::LeftStick(d), None) => ldir == Some(d),
             };
+            let pressed = if pressed {
+                now.duration_since(*self.since[i].get_or_insert(now)) >= self.delays[i]
+            } else {
+                self.since[i] = None;
+                false
+            };
             if pressed == self.active[i] {
                 continue;
             }
@@ -536,6 +619,7 @@ impl DesktopState {
                 }
                 Action::Mode => out.toggle_mode |= pressed,
                 Action::Osk => out.toggle_osk |= pressed,
+                Action::PowerOff => out.power_off |= pressed,
             }
         }
 
@@ -715,6 +799,72 @@ mod tests {
 
     fn key_events(dev: &mut DesktopDevices) -> Vec<(i32, i32)> {
         dev.trace.as_mut().unwrap().drain(..).filter(|e| e.1 == "key").map(|e| (e.2, e.3)).collect()
+    }
+
+    fn chord_cfg(pairs: &[(&str, &str)]) -> config::Desktop {
+        let steam_chords = pairs.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
+        let c = config::Config { steam_chords, ..Default::default() };
+        c.validate().unwrap();
+        c.chord_desktop()
+    }
+
+    #[test]
+    fn chords_stick_hold_and_power_off() {
+        let cfg = chord_cfg(&[
+            ("lstick_up", "KEY_VOLUMEUP"),
+            ("lstick_down", "KEY_VOLUMEDOWN"),
+            ("b", "hold:2400:super+w"),
+            ("y", "poweroff"),
+        ]);
+        let h = config::Haptics { enabled: false, ..Default::default() };
+        let mut dev = DesktopDevices::recorder();
+        let mut d = DesktopState::new(&cfg);
+        let t0 = Instant::now();
+        let at = |d: &mut DesktopState, dev: &mut DesktopDevices, ms: u64, st: State| {
+            d.update(&st, t0 + Duration::from_millis(ms), &cfg, &h, dev, None)
+        };
+        // Stick up: volume up stays held (the desktop repeats it); diagonals pick one axis.
+        at(&mut d, &mut dev, 0, State { ly: 30000, lx: 9000, ..Default::default() });
+        at(&mut d, &mut dev, 4, State { ly: 10000, ..Default::default() });
+        assert_eq!(key_events(&mut dev), [(115, 1)]);
+        at(&mut d, &mut dev, 8, State { ly: -30000, ..Default::default() });
+        let mut ev = key_events(&mut dev);
+        ev.sort();
+        assert_eq!(ev, [(114, 1), (115, 0)]);
+        at(&mut d, &mut dev, 12, State::default());
+        assert_eq!(key_events(&mut dev), [(114, 0)]);
+        // A short B does nothing (nor any default binding); a long one acts once.
+        let b = State { buttons: btn::B, ..Default::default() };
+        at(&mut d, &mut dev, 100, b);
+        at(&mut d, &mut dev, 2400, b);
+        at(&mut d, &mut dev, 2410, State::default());
+        assert!(key_events(&mut dev).is_empty());
+        at(&mut d, &mut dev, 3000, b);
+        at(&mut d, &mut dev, 5400, b);
+        at(&mut d, &mut dev, 5500, b);
+        at(&mut d, &mut dev, 5600, State::default());
+        assert_eq!(key_events(&mut dev).len(), 4);
+        let y = State { buttons: btn::Y, ..Default::default() };
+        assert!(at(&mut d, &mut dev, 6000, y).power_off);
+        assert!(!at(&mut d, &mut dev, 6004, y).power_off);
+    }
+
+    #[test]
+    fn steam_layer_keeps_held_input_out() {
+        let mut l = SteamLayer::default();
+        let st = |buttons, ly, rt| State { buttons, ly, rt, ..Default::default() };
+        // Running in a game (stick up, A held), then Steam: neither reaches the chords.
+        assert_eq!(l.step(&st(btn::A, 30000, 0)), (st(btn::A, 30000, 0), None));
+        assert_eq!(l.step(&st(btn::A | btn::STEAM, 30000, 0)), (State::default(), Some(LayerEdge::Enter)));
+        // Centered, then up again: now it is a chord. Steam itself is never passed on.
+        assert_eq!(l.step(&st(btn::STEAM, 0, 0)).0, State::default());
+        assert_eq!(l.step(&st(btn::STEAM | btn::X, 30000, 20000)).0, st(btn::X, 30000, 20000));
+        // Steam released first: the rest stays hidden from the game until let go.
+        assert_eq!(l.step(&st(btn::X, 30000, 20000)), (State::default(), Some(LayerEdge::Leave)));
+        assert_eq!(l.step(&st(0, 0, 0)), (State::default(), None));
+        assert_eq!(l.step(&st(btn::X, 30000, 20000)).0, st(btn::X, 30000, 20000));
+        // A thumb resting on a pad keeps working in both layers.
+        assert_eq!(l.step(&st(btn::STEAM | btn::RPAD_TOUCH, 0, 0)).0.buttons, btn::RPAD_TOUCH);
     }
 
     #[test]

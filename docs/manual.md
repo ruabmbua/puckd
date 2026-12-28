@@ -70,6 +70,26 @@ The left stick can press keys instead of scrolling: set `stick_scroll_speed = 0`
 With `scroll_circular = true` in `[desktop]`, circling on the left trackpad scrolls (clockwise
 = down), as in Steam's desktop layout. `scroll_circle_degrees` sets the turn per wheel notch.
 
+### Steam button layer
+
+Bindings in `[steam_chords]` act while the **Steam button** is held, in both modes, with the
+same inputs and actions as `[desktop.buttons]`. For example, close to Steam's own chords:
+
+```toml
+[steam_chords]
+lstick_up = "KEY_VOLUMEUP"
+lstick_down = "KEY_VOLUMEDOWN"
+x = "osk"
+y = "poweroff"               # turn the controller off
+b = "hold:2400:super+w"      # after holding it for 2.4 s
+rt = "BTN_LEFT"
+lt = "BTN_RIGHT"
+```
+
+Meanwhile the right trackpad and right stick move the pointer, and games and the overlay see a
+neutral controller. Buttons held while Steam is pressed or released don't act until pressed
+again. With any chord set, the Steam button itself is no longer sent to games.
+
 ## Gamepad mode
 
 Games see a regular game controller. The emulated controller is part of the
